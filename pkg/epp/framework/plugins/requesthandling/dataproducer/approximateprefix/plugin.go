@@ -564,7 +564,7 @@ func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, en
 	}
 	next := promptSet{first: make(map[uint64]int, count), prompts: make([][]uint64, 0, count)}
 	type addition struct {
-		prompt []uint64
+		index  int
 		digest uint64
 	}
 	var novel []addition
@@ -577,7 +577,7 @@ func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, en
 		if stored := keys.imported.find(digest, prompt); stored != nil {
 			next.addImmutable(digest, stored)
 		} else {
-			novel = append(novel, addition{prompt, digest})
+			novel = append(novel, addition{i, digest})
 		}
 	}
 	keys.imported = next
@@ -589,11 +589,12 @@ func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, en
 		if err := ctx.Err(); err != nil {
 			return scratch, err
 		}
-		p.indexerInst.Add(uint64sToBlockHashes(item.prompt), srv)
+		prompt := set.Prompts[item.index]
+		p.indexerInst.Add(uint64sToBlockHashes(prompt), srv)
 		if err := ctx.Err(); err != nil {
 			return scratch, err
 		}
-		keys.imported.addClone(item.digest, item.prompt)
+		keys.imported.addClone(item.digest, prompt)
 	}
 	return scratch, nil
 }
