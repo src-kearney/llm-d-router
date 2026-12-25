@@ -356,9 +356,9 @@ func peerMergedSize(t *testing.T, producer *dataProducer, endpointID string) int
 	v, ok := producer.peerMerged.Load(endpointID)
 	require.True(t, ok, "expected peerMerged entry for %s", endpointID)
 	s := v.(*mergedKeySet)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.keys)
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	return len(s.imported.prompts)
 }
 
 func TestMergeRemoteHashesSkipsUnchangedDigest(t *testing.T) {
@@ -571,16 +571,32 @@ func TestReplicationAggregateCodecEquivalence(t *testing.T) {
 }
 
 func TestAggregatePromptSetDigestCollision(t *testing.T) {
-	seen := aggregatePromptSet{first: make(map[uint64]int)}
+	seen := promptSet{first: make(map[uint64]int)}
 	const digest = 1
-	require.True(t, seen.add(digest, []uint64{1, 2}))
-	require.True(t, seen.add(digest, []uint64{1, 2, 3}))
-	require.True(t, seen.add(digest, []uint64{2, 1}))
-	require.False(t, seen.add(digest, []uint64{1, 2}))
-	require.False(t, seen.add(digest, []uint64{1, 2, 3}))
-	require.False(t, seen.add(digest, []uint64{2, 1}))
-	require.True(t, seen.add(digest, []uint64{1}))
+	require.True(t, seen.addClone(digest, []uint64{1, 2}))
+	require.True(t, seen.addClone(digest, []uint64{1, 2, 3}))
+	require.True(t, seen.addClone(digest, []uint64{2, 1}))
+	require.False(t, seen.addClone(digest, []uint64{1, 2}))
+	require.False(t, seen.addClone(digest, []uint64{1, 2, 3}))
+	require.False(t, seen.addClone(digest, []uint64{2, 1}))
+	require.True(t, seen.addClone(digest, []uint64{1}))
 	require.Equal(t, [][]uint64{{1, 2}, {1, 2, 3}, {2, 1}, {1}}, seen.prompts)
+}
+
+func TestPromptSetOwnership(t *testing.T) {
+	seen := promptSet{first: make(map[uint64]int)}
+	const digest = 1
+	source := []uint64{1, 2}
+	immutable := []uint64{3, 4}
+	require.True(t, seen.addClone(digest, source))
+	require.True(t, seen.addImmutable(digest, immutable))
+	require.False(t, seen.addImmutable(digest, source))
+	require.False(t, seen.addClone(digest, immutable))
+	require.Len(t, seen.prompts, 2)
+	require.NotSame(t, &source[0], &seen.prompts[0][0])
+	require.Same(t, &immutable[0], &seen.prompts[1][0])
+	source[0] = 9
+	require.Equal(t, [][]uint64{{1, 2}, {3, 4}}, seen.prompts)
 }
 
 func TestCrossReplicaDeclaresSyncHashKey(t *testing.T) {

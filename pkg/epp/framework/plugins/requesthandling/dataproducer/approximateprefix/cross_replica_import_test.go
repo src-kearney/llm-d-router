@@ -18,6 +18,9 @@ package approximateprefix
 
 import (
 	"context"
+	"maps"
+	"math/rand/v2"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,7 +61,7 @@ func newImportingProducer(t *testing.T) *dataProducer {
 
 var importPodID = k8stypes.NamespacedName{Namespace: "ns", Name: "decode-0"}
 
-func registerImportEndpoint(t *testing.T, producer *dataProducer) {
+func registerImportEndpoint(t testing.TB, producer *dataProducer) {
 	t.Helper()
 	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: importPodID}, fwkdl.NewMetrics())
 	require.NoError(t, producer.Extract(context.Background(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
@@ -94,6 +97,54 @@ func TestImportCrossReplicaAddsPeerPromptsWithoutEcho(t *testing.T) {
 	require.Equal(t, 2, matchLen(producer, 4, 5))
 	require.Equal(t, 2, peerMergedSize(t, producer, endpointID), "local prompts are not recorded as imported")
 	require.Equal(t, [][]blockHash{{9, 9}}, producer.recent.snapshot(endpointID), "imported prompts must not enter the recent window")
+}
+
+func TestImportCrossReplicaLocalOverlapChanges(t *testing.T) {
+	producer := newImportingProducer(t)
+	registerImportEndpoint(t, producer)
+	id := importPodID.String()
+	peer := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1, 3}, {2, 3}, nil, {3}}}
+	producer.recent.record(id, []blockHash{1, 3})
+	require.NoError(t, producer.ImportCrossReplica(t.Context(), id, peer))
+	require.Equal(t, 2, peerMergedSize(t, producer, id))
+	require.Equal(t, 0, matchLen(producer, 1))
+	require.Equal(t, 2, matchLen(producer, 2, 3))
+	producer.recent.removePrompt(id, []blockHash{1, 3})
+	producer.recent.record(id, []blockHash{2, 3})
+	require.NoError(t, producer.ImportCrossReplica(t.Context(), id, peer))
+	require.Equal(t, 2, peerMergedSize(t, producer, id))
+	require.Equal(t, 2, matchLen(producer, 1, 3))
+}
+
+func TestImportCrossReplicaRetainsOwnedPrompts(t *testing.T) {
+	producer := newImportingProducer(t)
+	registerImportEndpoint(t, producer)
+	id := importPodID.String()
+	peer := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1, 2}, {3, 4}}}
+	counter := &cancelingIndexer{indexerInterface: producer.indexerInst, cancelAfter: -1}
+	producer.indexerInst = counter
+	require.NoError(t, producer.ImportCrossReplica(t.Context(), id, peer))
+	next := peer.Clone()
+	peer.Prompts[0][0] = 9
+	require.NoError(t, producer.ImportCrossReplica(t.Context(), id, next))
+	require.EqualValues(t, 2, counter.adds.Load())
+}
+
+func TestImportCrossReplicaRetainedAllocations(t *testing.T) {
+	producer := newImportingProducer(t)
+	registerImportEndpoint(t, producer)
+	id := importPodID.String()
+	peer := &attrprefix.PrefixHashSet{}
+	for i := range 256 {
+		producer.recent.record(id, []blockHash{blockHash(i)})
+		peer.AppendContent([]uint64{uint64(i + 256)})
+	}
+	ctx := t.Context()
+	require.NoError(t, producer.ImportCrossReplica(ctx, id, peer))
+	var err error
+	allocs := testing.AllocsPerRun(10, func() { err = producer.ImportCrossReplica(ctx, id, peer) })
+	require.NoError(t, err)
+	require.Less(t, allocs, float64(len(peer.Prompts))/2, "retained prompts should not allocate a key per prompt")
 }
 
 func TestImportCrossReplicaEmptyPeerClearsKeysOnly(t *testing.T) {
@@ -232,5 +283,86 @@ func TestExtractStaleDeleteReleasesLifecycleLock(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("lifecycleMu still held after a stale delete")
+	}
+}
+
+func TestImportCrossReplicaSparsePeerWindow(t *testing.T) {
+	p := newImportingProducer(t)
+	registerImportEndpoint(t, p)
+	id := importPodID.String()
+	peer := &attrprefix.PrefixHashSet{}
+	for i := range 256 {
+		peer.AppendContent([]uint64{uint64(i)})
+	}
+	// Check both a fresh import and a full peer window shrinking to one prompt.
+	for _, warm := range []bool{false, true} {
+		if warm {
+			p.recent.forget(id)
+			require.NoError(t, p.ImportCrossReplica(t.Context(), id, peer))
+		}
+		for i := range len(peer.Prompts) - 1 {
+			p.recent.record(id, []blockHash{blockHash(i)})
+		}
+		require.NoError(t, p.ImportCrossReplica(t.Context(), id, peer))
+		got := p.mergedKeys(id).imported.prompts
+		require.Equal(t, [][]uint64{{255}}, got)
+		require.Less(t, cap(got), len(peer.Prompts), "one peer-only prompt should not retain a full window")
+	}
+}
+
+func TestImportCrossReplicaCanceledBeforeEndpointRecreation(t *testing.T) {
+	p := newImportingProducer(t)
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{ID: importPodID}, fwkdl.NewMetrics())
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventAddOrUpdate, Endpoint: ep}))
+	id := importPodID.String()
+	gate := &gatedIndexer{indexerInterface: p.indexerInst, waiting: make(chan struct{}), release: make(chan struct{})}
+	p.indexerInst = gate
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	peer := &attrprefix.PrefixHashSet{Prompts: [][]uint64{{1, 2}, {3, 4}}}
+	go func() { done <- p.ImportCrossReplica(ctx, id, peer) }()
+	select {
+	case <-gate.waiting:
+	case err := <-done:
+		t.Fatalf("import ended before Add: %v", err)
+	}
+	cancel()
+	close(gate.release)
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, p.Extract(t.Context(), fwkdl.EndpointEvent{Type: fwkdl.EventDelete, Endpoint: ep}))
+	_, ok := p.peerMerged.Load(id)
+	require.False(t, ok)
+	registerImportEndpoint(t, p)
+	require.Zero(t, matchLen(p, 1, 2))
+	require.NoError(t, p.ImportCrossReplica(t.Context(), id, peer))
+	require.Equal(t, 2, matchLen(p, 1, 2))
+	require.Equal(t, 2, matchLen(p, 3, 4))
+}
+
+func TestImportCrossReplicaMatchesReference(t *testing.T) {
+	p := newImportingProducer(t)
+	registerImportEndpoint(t, p)
+	id := importPodID.String()
+	rng := rand.New(rand.NewPCG(13, 17))
+	pool := [][]uint64{{0}, {0, 0}, {1, 0}, {2, 0}, {1, 2}, {1, 2, 3}, {1, 2, 4}}
+	for range 100 {
+		p.recent.forget(id)
+		local := pool[rng.IntN(len(pool))]
+		p.recent.record(id, uint64sToBlockHashes(local))
+		peer := &attrprefix.PrefixHashSet{}
+		want := map[string][]uint64{}
+		for range rng.IntN(20) {
+			prompt := pool[rng.IntN(len(pool))]
+			peer.AppendContent(slices.Clone(prompt))
+			if !slices.Equal(prompt, local) {
+				want[promptKey(uint64sToBlockHashes(prompt))] = prompt
+			}
+		}
+		require.NoError(t, p.ImportCrossReplica(t.Context(), id, peer))
+		for _, prompt := range peer.Prompts {
+			clear(prompt)
+		}
+		require.ElementsMatch(t, slices.Collect(maps.Values(want)), p.mergedKeys(id).imported.prompts)
 	}
 }

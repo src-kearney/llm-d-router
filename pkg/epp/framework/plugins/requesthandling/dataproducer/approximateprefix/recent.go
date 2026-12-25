@@ -188,12 +188,8 @@ func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 	return set
 }
 
-// keySet returns the promptKey of each live content slot buffered for
-// endpointID, encoding through scratch and returning the grown buffer for
-// reuse. The caller owns the map. It is nil when the endpoint has no prompts.
-// Only the outer slice is copied under the window's lock, so encoding does not
-// block records of the same endpoint.
-func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
+// keySet indexes immutable prompts outside the window lock.
+func (w *recentWindow) keySet(endpointID string) promptSet {
 	w.mu.RLock()
 	buf := w.pending[endpointID]
 	w.mu.RUnlock()
@@ -208,20 +204,13 @@ func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]str
 		}
 		buf.mu.Unlock()
 	}
-	if len(prompts) == 0 {
-		return nil, scratch
+	// Each block hash includes its predecessor. Use the last hash to narrow
+	// the search and compare the entire prompt on a match.
+	keys := promptSet{first: make(map[uint64]int, len(prompts)), prompts: prompts[:0]}
+	for _, prompt := range prompts {
+		keys.addImmutable(prompt[len(prompt)-1], prompt)
 	}
-	longest := 0
-	for _, p := range prompts {
-		longest = max(longest, len(p))
-	}
-	scratch = slices.Grow(scratch[:0], 8+8*longest)
-	keys := make(map[string]struct{}, len(prompts))
-	for _, p := range prompts {
-		scratch = appendPromptKeyUint64(scratch[:0], p)
-		keys[string(scratch)] = struct{}{}
-	}
-	return keys, scratch
+	return keys
 }
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.

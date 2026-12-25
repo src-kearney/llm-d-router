@@ -112,15 +112,12 @@ type dataProducer struct {
 	estimateTokens atomic.Bool
 }
 
-// mergedKeySet is the per-endpoint set stored in peerMerged. keys holds the
-// prompt keys of the latest peer window that have been Added to the indexer.
-// digest is the xxhash of the last processed PrefixHashSet.Prompts so the
-// request-path merge can skip snapshot/key work when the sync attribute is
-// unchanged. importMu is held for a whole import of this endpoint.
+// mergedKeySet tracks peer-only prompts and the last imported window digest per endpoint.
 type mergedKeySet struct {
-	importMu   sync.Mutex
-	mu         sync.Mutex
-	keys       map[string]struct{}
+	importMu sync.Mutex
+	imported promptSet // guarded by importMu
+
+	mu         sync.Mutex // guards digest and haveDigest
 	digest     uint64
 	haveDigest bool
 }
@@ -490,8 +487,7 @@ func (p *dataProducer) mergeRemoteHashes(pods []fwksched.Endpoint) {
 	if !p.syncerActive() || p.indexerInst == nil {
 		return
 	}
-	// One buffer encodes every key of this call. Stored keys are string
-	// copies, so reuse across pods does not change them.
+	// Reuse the encoding buffer across endpoints.
 	var scratch []byte
 	for _, pod := range pods {
 		set, ok := peekPrefixHashSet(pod, p.syncHashDK)
@@ -541,89 +537,70 @@ func (p *dataProducer) ImportCrossReplica(ctx context.Context, endpointID string
 	return err
 }
 
-// importPeerSet Adds the prompts of set that are neither in the local recent
-// window nor already recorded for endpointID, and records each key only after
-// its Add. Keys that left the peer window are dropped so a prompt that leaves
-// and returns is Added again. Merged prompts are not recorded into the recent
-// window (no echo). Keys are encoded through scratch, and the grown buffer is
-// returned for reuse. Callers hold keys.importMu.
+// importPeerSet runs under keys.importMu. Keep retained prompts even if a
+// later Add is canceled, so a retry won't touch their LRU positions.
 func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, endpointID string, newServer func() server, set *attrprefix.PrefixHashSet, scratch []byte) ([]byte, error) {
-	var localSet map[string]struct{}
-	localSet, scratch = p.recent.keySet(endpointID, scratch)
-	longest := 0
-	for _, prompt := range set.Prompts {
-		longest = max(longest, len(prompt))
+	if len(set.Prompts) == 0 {
+		keys.imported = promptSet{}
+		return scratch, nil
 	}
-	// A map lookup of string(scratch) does not allocate; storing a new key does.
-	scratch = slices.Grow(scratch[:0], 8+8*longest)
-	active := make(map[string]struct{}, len(set.Prompts))
-	for _, prompt := range set.Prompts {
-		if len(prompt) == 0 {
+	if err := ctx.Err(); err != nil {
+		return scratch, err
+	}
+	local := p.recent.keySet(endpointID)
+	// Size the retained index for peer-only prompts, even after a large window shrinks.
+	skip := make([]bool, len(set.Prompts))
+	count := 0
+	for i, prompt := range set.Prompts {
+		if len(prompt) == 0 || local.find(prompt[len(prompt)-1], prompt) != nil {
+			skip[i] = true
+			continue
+		}
+		count++
+	}
+	if count == 0 {
+		keys.imported = promptSet{}
+		return scratch, nil
+	}
+	next := promptSet{first: make(map[uint64]int, count), prompts: make([][]uint64, 0, count)}
+	type addition struct {
+		prompt []uint64
+		digest uint64
+	}
+	var novel []addition
+	for i, prompt := range set.Prompts {
+		if skip[i] {
 			continue
 		}
 		scratch = appendPromptKeyUint64(scratch[:0], prompt)
-		if _, ok := localSet[string(scratch)]; ok {
-			continue
+		digest := maphash.Bytes(importSeed, scratch)
+		if stored := keys.imported.find(digest, prompt); stored != nil {
+			next.addImmutable(digest, stored)
+		} else {
+			novel = append(novel, addition{prompt, digest})
 		}
-		active[string(scratch)] = struct{}{}
 	}
-	novel := keys.pruneAndDiff(active)
+	keys.imported = next
 	if len(novel) == 0 {
 		return scratch, nil
 	}
 	srv := newServer()
-	for _, prompt := range set.Prompts {
-		if len(prompt) == 0 {
-			continue
+	for _, item := range novel {
+		if err := ctx.Err(); err != nil {
+			return scratch, err
 		}
-		scratch = appendPromptKeyUint64(scratch[:0], prompt)
-		if _, ok := novel[string(scratch)]; !ok {
-			continue
+		p.indexerInst.Add(uint64sToBlockHashes(item.prompt), srv)
+		if err := ctx.Err(); err != nil {
+			return scratch, err
 		}
-		if ctx.Err() != nil {
-			return scratch, ctx.Err()
-		}
-		p.indexerInst.Add(uint64sToBlockHashes(prompt), srv)
-		if !keys.record(ctx, string(scratch)) {
-			return scratch, ctx.Err()
-		}
+		keys.imported.addClone(item.digest, item.prompt)
 	}
 	return scratch, nil
 }
 
 func (p *dataProducer) mergedKeys(endpointID string) *mergedKeySet {
-	v, _ := p.peerMerged.LoadOrStore(endpointID, &mergedKeySet{keys: make(map[string]struct{})})
+	v, _ := p.peerMerged.LoadOrStore(endpointID, &mergedKeySet{})
 	return v.(*mergedKeySet)
-}
-
-// pruneAndDiff drops recorded keys that are not in active and returns the
-// active keys not recorded yet.
-func (s *mergedKeySet) pruneAndDiff(active map[string]struct{}) map[string]struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k := range s.keys {
-		if _, ok := active[k]; !ok {
-			delete(s.keys, k)
-		}
-	}
-	novel := make(map[string]struct{})
-	for k := range active {
-		if _, ok := s.keys[k]; !ok {
-			novel[k] = struct{}{}
-		}
-	}
-	return novel
-}
-
-// record marks key as Added unless ctx is done.
-func (s *mergedKeySet) record(ctx context.Context, key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ctx.Err() != nil {
-		return false
-	}
-	s.keys[key] = struct{}{}
-	return true
 }
 
 // peekPrefixHashSet returns the sync attribute without cloning when the
@@ -902,7 +879,7 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	}
 
 	remaining := syncedHashBudget(p.config)
-	seen := aggregatePromptSet{first: make(map[uint64]int)}
+	seen := promptSet{first: make(map[uint64]int)}
 	seed := maphash.MakeSeed()
 	var scratch []byte
 	// Walk each window newest first. A prompt that cannot fit ends that
@@ -922,7 +899,7 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 			}
 			prompt := window[last]
 			scratch = appendPromptKeyUint64(scratch[:0], prompt)
-			if !seen.add(maphash.Bytes(seed, scratch), prompt) {
+			if !seen.addClone(maphash.Bytes(seed, scratch), prompt) {
 				continue
 			}
 			remaining -= len(prompt)
@@ -938,24 +915,50 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
 }
 
-// A digest indexes exact prompt comparisons against the aggregate's copies.
-// Allocate collision buckets only when distinct prompts have the same digest.
-type aggregatePromptSet struct {
+// The digest narrows the search. Only exact prompt matches are duplicates.
+type promptSet struct {
 	first      map[uint64]int
 	collisions map[uint64][]int
 	prompts    [][]uint64
 }
 
-func (s *aggregatePromptSet) add(digest uint64, prompt []uint64) bool {
+// Imports compare successive windows, so their digest seed must span calls.
+var importSeed = maphash.MakeSeed()
+
+func (s *promptSet) find(digest uint64, prompt []uint64) []uint64 {
+	first, ok := s.first[digest]
+	if !ok {
+		return nil
+	}
+	return s.match(first, digest, prompt)
+}
+
+func (s *promptSet) match(first int, digest uint64, prompt []uint64) []uint64 {
+	if slices.Equal(s.prompts[first], prompt) {
+		return s.prompts[first]
+	}
+	for _, other := range s.collisions[digest] {
+		if slices.Equal(s.prompts[other], prompt) {
+			return s.prompts[other]
+		}
+	}
+	return nil
+}
+
+func (s *promptSet) addClone(digest uint64, prompt []uint64) bool {
+	return s.insert(digest, prompt, true)
+}
+
+// addImmutable retains prompt. Callers must not modify it after insertion.
+func (s *promptSet) addImmutable(digest uint64, prompt []uint64) bool {
+	return s.insert(digest, prompt, false)
+}
+
+func (s *promptSet) insert(digest uint64, prompt []uint64, clone bool) bool {
 	index := len(s.prompts)
 	if first, ok := s.first[digest]; ok {
-		if slices.Equal(s.prompts[first], prompt) {
+		if s.match(first, digest, prompt) != nil {
 			return false
-		}
-		for _, other := range s.collisions[digest] {
-			if slices.Equal(s.prompts[other], prompt) {
-				return false
-			}
 		}
 		if s.collisions == nil {
 			s.collisions = make(map[uint64][]int)
@@ -964,7 +967,10 @@ func (s *aggregatePromptSet) add(digest uint64, prompt []uint64) bool {
 	} else {
 		s.first[digest] = index
 	}
-	s.prompts = append(s.prompts, slices.Clone(prompt))
+	if clone {
+		prompt = slices.Clone(prompt)
+	}
+	s.prompts = append(s.prompts, prompt)
 	return true
 }
 
