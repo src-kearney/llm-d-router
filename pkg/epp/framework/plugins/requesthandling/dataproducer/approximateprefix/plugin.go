@@ -112,7 +112,11 @@ type dataProducer struct {
 	estimateTokens atomic.Bool
 }
 
-// mergedKeySet tracks peer-only prompts and the last imported window digest per endpoint.
+// mergedKeySet is the per-endpoint set stored in peerMerged. imported holds
+// owned copies of the peer-only prompts already added to the indexer.
+// digest is the xxhash of the last processed PrefixHashSet.Prompts so the
+// request-path merge can skip snapshot/key work when the sync attribute is
+// unchanged. importMu is held for a whole import of this endpoint.
 type mergedKeySet struct {
 	importMu sync.Mutex
 	imported promptSet // guarded by importMu
@@ -537,8 +541,12 @@ func (p *dataProducer) ImportCrossReplica(ctx context.Context, endpointID string
 	return err
 }
 
-// importPeerSet runs under keys.importMu. Keep retained prompts even if a
-// later Add is canceled, so a retry won't touch their LRU positions.
+// importPeerSet reuses owned copies of prompts that remain peer-only and
+// clones new prompts only after Add completes without cancellation.
+// Dropping stale entries ensures that a prompt that leaves
+// and returns is Added again. Merged prompts are not recorded into the recent
+// window (no echo). Keys are encoded through scratch, and the grown buffer is
+// returned for reuse. Callers hold keys.importMu.
 func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, endpointID string, newServer func() server, set *attrprefix.PrefixHashSet, scratch []byte) ([]byte, error) {
 	if len(set.Prompts) == 0 {
 		keys.imported = promptSet{}
@@ -580,6 +588,7 @@ func (p *dataProducer) importPeerSet(ctx context.Context, keys *mergedKeySet, en
 			novel = append(novel, addition{i, digest})
 		}
 	}
+	// Preserve LRU order on retry if a later Add is canceled.
 	keys.imported = next
 	if len(novel) == 0 {
 		return scratch, nil
@@ -916,7 +925,8 @@ func (p *dataProducer) aggregatePrompts(values []any) any {
 	return &attrprefix.PrefixHashSet{Prompts: seen.prompts}
 }
 
-// The digest narrows the search. Only exact prompt matches are duplicates.
+// A digest indexes exact prompt comparisons against stored prompts.
+// Allocate collision buckets only when distinct prompts have the same digest.
 type promptSet struct {
 	first      map[uint64]int
 	collisions map[uint64][]int

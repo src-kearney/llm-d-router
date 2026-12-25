@@ -791,6 +791,8 @@ func TestRecentWindowKeySetMatchesPromptKey(t *testing.T) {
 	require.Nil(t, got.find(2, []uint64{2}))
 	require.Nil(t, got.find(9, []uint64{9}))
 	require.Equal(t, [][]uint64{{9}}, w.keySet("other").prompts)
+	// Longer than the window, so the stored entry is head-capped and the
+	// earlier prompts are evicted.
 	w.record("ep", []blockHash{4, 5, 6, 7, 8, 9, 10, 11, 12, 13})
 	require.Equal(t, [][]uint64{{4, 5, 6, 7, 8, 9, 10, 11}}, w.keySet("ep").prompts)
 	w.forget("ep")

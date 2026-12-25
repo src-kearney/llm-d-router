@@ -188,7 +188,10 @@ func (w *recentWindow) sequenced(endpointID string) *attrprefix.PrefixHashSet {
 	return set
 }
 
-// keySet indexes immutable prompts outside the window lock.
+// keySet indexes each live content slot buffered for endpointID. The caller
+// owns the index but shares immutable prompt data with the window.
+// Only the outer slice is copied under the window's lock, so indexing does not
+// block records of the same endpoint.
 func (w *recentWindow) keySet(endpointID string) promptSet {
 	w.mu.RLock()
 	buf := w.pending[endpointID]

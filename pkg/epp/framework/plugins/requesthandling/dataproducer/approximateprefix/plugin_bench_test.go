@@ -133,7 +133,11 @@ func BenchmarkProduce(b *testing.B) {
 	}
 }
 
-// BenchmarkProduceCrossSync measures steady, reordered and changed peer windows.
+// BenchmarkProduceCrossSync compares Produce cost with cross-replica merge
+// disabled, enabled with an empty peer window, enabled with a steady-state
+// peer window already folded into peerMerged (the common hot-path case), and
+// enabled with a changing window. Both churn cases reorder prompts, and
+// syncOnContentChange also replaces one peer prompt.
 func BenchmarkProduceCrossSync(b *testing.B) {
 	const (
 		numPods         = 96
