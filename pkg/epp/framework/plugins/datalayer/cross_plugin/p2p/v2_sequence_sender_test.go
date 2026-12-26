@@ -129,6 +129,7 @@ type recordingV2Server struct {
 	replicaID   string
 	streamCount int
 	hellos      []*v2pb.Hello
+	requests    []*v2pb.SyncRequest
 	seqBatches  []*v2pb.SequenceBatch
 	snapshots   []*v2pb.SnapshotBatch
 	events      []recordedEvent
@@ -193,6 +194,13 @@ func (r *recordingV2Server) unblock() {
 		close(r.releaseRecv)
 	}
 	r.mu.Unlock()
+}
+
+// received returns the requests that followed the Hello of each stream.
+func (r *recordingV2Server) received() []*v2pb.SyncRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*v2pb.SyncRequest(nil), r.requests...)
 }
 
 func (r *recordingV2Server) sendRepair(req *v2pb.RepairRequest) {
@@ -298,6 +306,7 @@ func (r *recordingV2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncReques
 				return nil
 			}
 			r.mu.Lock()
+			r.requests = append(r.requests, item.req)
 			switch body := item.req.GetBody().(type) {
 			case *v2pb.SyncRequest_Sequence:
 				cloned := proto.CloneOf(body.Sequence)
@@ -1390,7 +1399,7 @@ func TestV2SequenceSenderSmallFrameFallsBackToSnapshot(t *testing.T) {
 	srv := newRecordingV2Server(t, "small", 4096,
 		v2pb.Capability_CAPABILITY_SNAPSHOTS, v2pb.Capability_CAPABILITY_SEQUENCED)
 	a := newV2Replica(t, "a", "127.0.0.1:0")
-	require.NoError(t, registerSequencedMetrics(prometheus.NewRegistry(), a.syncer))
+	require.NoError(t, registerMetrics(prometheus.NewRegistry(), a.syncer))
 	a.peers.set(peerOf("small", srv.address()))
 	waitLinkCap(t, a, "small", v2CapSnapshot)
 
@@ -1858,6 +1867,33 @@ func TestV2SequenceSenderDuplicateEndpointPreservesReadError(t *testing.T) {
 	}
 	failures := s.SetBatch(t.Context(), spec, []string{"ns/a", "ns/a"}, time.Second)
 	assert.Contains(t, failures, "ns/a")
+}
+
+func TestV2SingleOwnerKeySendsSequencedValuesWhole(t *testing.T) {
+	a := newV2Replica(t, "a", "127.0.0.1:0")
+	b := newV2Replica(t, "b", "127.0.0.1:0")
+	mesh(a, b)
+	prompts := [][]uint64{{1, 2}, {3}}
+	specOf := func(owned string) fwkdl.CrossReplicaSpec {
+		spec := newPrefixHarness().spec()
+		spec.Ownership = fwkdl.OwnershipSingleOwner
+		spec.Read = func(endpointID string) fwkdl.Cloneable {
+			if endpointID != owned {
+				return nil
+			}
+			return makePrefixSet(0, prompts...)
+		}
+		return spec
+	}
+	endpointIDs := []string{testEndpointID, "x/other"}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Empty(c, a.syncer.SetBatch(t.Context(), specOf(testEndpointID), endpointIDs, time.Second))
+		require.Empty(c, b.syncer.SetBatch(t.Context(), specOf("x/other"), endpointIDs, time.Second))
+		value, ok, err := b.syncer.Get(t.Context(), specOf("x/other"), testEndpointID)
+		require.NoError(c, err)
+		require.True(c, ok)
+		assert.Equal(c, prompts, value.(*attrprefix.PrefixHashSet).Prompts)
+	}, eventually, tick)
 }
 
 func TestV2SequenceSenderPartialSendDoesNotSuppressHeartbeat(t *testing.T) {

@@ -118,6 +118,18 @@ func classifyV2Error(err error) error {
 
 func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResponse]) error {
 	s := srv.syncer
+	var (
+		authID     peerIdentity
+		verifyMTLS = s.tls != nil && s.tls.mtls
+	)
+	if verifyMTLS {
+		var err error
+		authID, err = peerIdentityFromStream(stream.Context(), s.tls)
+		if err != nil {
+			s.identityLog.Do(func() { ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected unauthenticated v2 stream") })
+			return status.Error(codes.Unauthenticated, err.Error())
+		}
+	}
 	streamSeq := s.beginInboundStream()
 	var trackedReplica string
 	defer func() { s.endInboundStream(trackedReplica, streamSeq) }()
@@ -134,6 +146,15 @@ func (srv *v2Server) Sync(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb
 	}
 	replicaID := hello.GetReplicaId()
 	podName := hello.GetPodName()
+	if verifyMTLS {
+		if err := s.tls.verifyEnvelope(authID, "", envelope{Replica: replicaID, Pod: podName}); err != nil {
+			s.identityLog.Do(func() {
+				ctrl.LoggerFrom(s.ctx).Error(err, "p2p-syncer: rejected v2 hello with mismatched identity",
+					"authPod", authID.Pod, "authNamespace", authID.Namespace, "replica", replicaID, "pod", podName)
+			})
+			return status.Error(codes.PermissionDenied, err.Error())
+		}
+	}
 	if replicaID == s.replicaID {
 		return nil
 	}
@@ -215,7 +236,7 @@ func (s *P2PSyncer) applySnapshotV2(
 ) bool {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replica, pod, streamSeq, false, now)
+	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replica, pod, streamSeq, false, now)
 	if !accepted || !active {
 		return active
 	}
@@ -227,12 +248,12 @@ func (s *P2PSyncer) applySnapshotV2(
 	var ids [16]string
 	changed := ids[:0]
 	for _, ev := range values {
-		if s.applyValueLocked(key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
+		if s.applyValueLocked(linkProtocolV2, key, replica, ks, byEndpoint, ev.GetEndpointId(), ev.GetPayload(), now) {
 			changed = append(changed, ev.GetEndpointId())
 		}
 	}
 	changed = s.applyDeletesLocked(replica, byEndpoint, deleted, now, changed)
-	s.evictOverLimitLocked(key, byEndpoint)
+	s.evictOverLimitLocked(linkProtocolV2, key, byEndpoint)
 	s.refreshAggregatesLocked(key, changed)
 	return true
 }
@@ -264,7 +285,7 @@ func recvFirstV2(stream grpc.BidiStreamingServer[v2pb.SyncRequest, v2pb.SyncResp
 func (s *P2PSyncer) activateStreamPeer(replicaID, pod string, streamSeq uint64, now time.Time) error {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
-	accepted, active, _ := s.acceptPeerStreamLocked(replicaID, pod, streamSeq, true, now)
+	accepted, active, _ := s.acceptPeerStreamLocked(linkProtocolV2, replicaID, pod, streamSeq, true, now)
 	if !active {
 		return status.Error(codes.Aborted, "p2p-syncer: stream superseded")
 	}
@@ -691,19 +712,24 @@ func (s *P2PSyncer) enqueueV2(frame []byte) {
 	s.enqueueProtocol(linkProtocolV2, maxV2QueuedBytes, queuedFrame{data: frame})
 }
 
-func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error {
+// broadcastDelete queues messages that remove endpointIDs for every peer link,
+// split like values at the message limit of each protocol.
+func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointIDs ...string) error {
 	if s.protocolVersion != protocolVersionV2 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
-	hasV1, hasV2, _ := s.linkProtocols()
+	hasV1, hasV2, v2Limit := s.linkProtocols()
 	if hasV2 {
 		req := &v2pb.SyncRequest{
 			Body: &v2pb.SyncRequest_Snapshot{
 				Snapshot: &v2pb.SnapshotBatch{
 					StateKey: string(key),
-					Deleted:  []string{endpointID},
+					Deleted:  endpointIDs,
 				},
 			},
+		}
+		if half := len(endpointIDs) / 2; half > 0 && proto.Size(req) > v2Limit {
+			return errors.Join(s.broadcastDelete(key, endpointIDs[:half]...), s.broadcastDelete(key, endpointIDs[half:]...))
 		}
 		frame, err := proto.Marshal(req)
 		if err != nil {
@@ -712,7 +738,7 @@ func (s *P2PSyncer) broadcastDelete(key fwkdl.StateKey, endpointID string) error
 		s.enqueueDelete(linkProtocolV2, frame)
 	}
 	if hasV1 {
-		return s.broadcastDeleteV1(key, endpointID)
+		return s.broadcastDeleteV1(key, endpointIDs...)
 	}
 	return nil
 }
